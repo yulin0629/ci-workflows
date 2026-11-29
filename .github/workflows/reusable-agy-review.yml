@@ -1,0 +1,172 @@
+name: Reusable Antigravity + OCR Code Review
+
+on:
+  workflow_call:
+    inputs:
+      review_url:
+        type: string
+        required: false
+        default: "https://agy-review-m4.yician0629.com"
+    secrets:
+      AGY_REVIEW_TOKEN:
+        required: true
+
+jobs:
+  antigravity-review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Run dual-engine Antigravity + OCR review
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AGY_REVIEW_TOKEN: ${{ secrets.AGY_REVIEW_TOKEN }}
+          AGY_REVIEW_URL: ${{ inputs.review_url }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          RAW_DIFF_FILE=$(mktemp)
+          DIFF_FILE=$(mktemp)
+          PAYLOAD_FILE=$(mktemp)
+          RESP_FILE=$(mktemp)
+          BODY_FILE=$(mktemp)
+          trap 'rm -f "$RAW_DIFF_FILE" "$DIFF_FILE" "$PAYLOAD_FILE" "$RESP_FILE" "$BODY_FILE"' EXIT
+
+          gh pr diff "$PR_NUMBER" -R "$REPO" > "$RAW_DIFF_FILE"
+          head -c 180000 "$RAW_DIFF_FILE" > "$DIFF_FILE"
+          if [ ! -s "$DIFF_FILE" ]; then
+            echo "Empty diff, skipping review."
+            exit 0
+          fi
+
+          jq -n \
+            --arg repo "$REPO" \
+            --argjson pr_number "$PR_NUMBER" \
+            --arg title "$PR_TITLE" \
+            --arg body "$PR_BODY" \
+            --arg base_ref "$BASE_REF" \
+            --arg head_ref "$HEAD_REF" \
+            --rawfile diff "$DIFF_FILE" \
+            '{repo: $repo, pr_number: $pr_number, title: $title, body: $body, base_ref: $base_ref, head_ref: $head_ref, diff: $diff}' \
+            > "$PAYLOAD_FILE"
+
+          HTTP_CODE=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' \
+            --connect-timeout 10 --max-time 30 \
+            -A "agy-review-ci/1.0" \
+            -H "Authorization: Bearer $AGY_REVIEW_TOKEN" \
+            -H "Content-Type: application/json" \
+            -X POST "$AGY_REVIEW_URL/review" \
+            --data-binary @"$PAYLOAD_FILE" || echo "000")
+
+          # Graceful degradation when M4 is offline/rebooting/FileVault-locked (Cloudflare 520-530, 502, 503, or connect failure)
+          if [[ "$HTTP_CODE" == "000" || "$HTTP_CODE" == "502" || "$HTTP_CODE" == "503" || "$HTTP_CODE" =~ ^52[0-9]$ || "$HTTP_CODE" == "530" ]]; then
+            echo "::warning::Review endpoint unavailable (HTTP $HTTP_CODE); skipping review so PR is not blocked."
+            head -c 500 "$RESP_FILE" || true
+            exit 0
+          fi
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::Review submit failed (HTTP $HTTP_CODE):"
+            cat "$RESP_FILE"
+            exit 1
+          fi
+
+          JOB_ID=$(jq -er '.job_id' "$RESP_FILE")
+          echo "Submitted review job: $JOB_ID"
+
+          CONSECUTIVE_ERRORS=0
+          for i in $(seq 1 60); do
+            sleep 5
+            POLL_CODE=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' \
+              --connect-timeout 10 --max-time 30 \
+              -A "agy-review-ci/1.0" \
+              -H "Authorization: Bearer $AGY_REVIEW_TOKEN" \
+              "$AGY_REVIEW_URL/jobs/$JOB_ID" || echo "000")
+
+            if [ "$POLL_CODE" -lt 200 ] || [ "$POLL_CODE" -ge 300 ]; then
+              CONSECUTIVE_ERRORS=$((CONSECUTIVE_ERRORS + 1))
+              echo "::warning::Poll #$i failed (HTTP $POLL_CODE, $CONSECUTIVE_ERRORS/3): $(head -c 300 "$RESP_FILE" || true)"
+              if [ "$CONSECUTIVE_ERRORS" -ge 3 ]; then
+                if [[ "$POLL_CODE" == "000" || "$POLL_CODE" == "502" || "$POLL_CODE" == "503" || "$POLL_CODE" =~ ^52[0-9]$ || "$POLL_CODE" == "530" ]]; then
+                  echo "::warning::Review endpoint went offline during poll (HTTP $POLL_CODE); skipping without failing PR."
+                  exit 0
+                fi
+                echo "::error::Aborting after 3 consecutive poll failures (HTTP $POLL_CODE)"
+                exit 1
+              fi
+              continue
+            fi
+            CONSECUTIVE_ERRORS=0
+
+            STATUS=$(jq -er '.status' "$RESP_FILE")
+            echo "Poll #$i ($((i*5))s): status=$STATUS"
+            if [ "$STATUS" = "done" ]; then
+              REVIEW=$(jq -er '.review' "$RESP_FILE")
+              DUR=$(jq -r '.duration_seconds // "?"' "$RESP_FILE")
+              SHORT_SHA="${HEAD_SHA:0:7}"
+              MARKER="<!-- agy-ocr-review -->"
+
+              printf '%s\n## Antigravity + OCR Code Review\n\n%s\n\n<sub>Commit `%s` · Reviewed via M4 (`%ss`)</sub>\n' \
+                "$MARKER" "$REVIEW" "$SHORT_SHA" "$DUR" > "$BODY_FILE"
+
+              # Update existing summary comment in place instead of spamming on each push
+              EXISTING_ID=$(gh api --paginate "/repos/$REPO/issues/$PR_NUMBER/comments" \
+                --jq '[.[] | select(.body | contains("<!-- agy-ocr-review -->")) | .id] | last // empty' || true)
+
+              if [ -n "$EXISTING_ID" ]; then
+                jq -n --rawfile body "$BODY_FILE" '{body: $body}' \
+                  | gh api -X PATCH "/repos/$REPO/issues/comments/$EXISTING_ID" --input - >/dev/null
+                echo "Updated existing review comment #$EXISTING_ID on PR #$PR_NUMBER"
+              else
+                gh pr comment "$PR_NUMBER" -R "$REPO" --body-file "$BODY_FILE"
+                echo "Posted new review comment on PR #$PR_NUMBER"
+              fi
+
+              # Post Critical/High native OCR findings as inline comments (deduplicated, best-effort)
+              INLINE_COUNT=$(jq -r '(.inline_comments // []) | length' "$RESP_FILE")
+              if [ "$INLINE_COUNT" -gt 0 ]; then
+                EXISTING_INLINE=$(gh api --paginate "/repos/$REPO/pulls/$PR_NUMBER/comments" \
+                  --jq '[.[] | select(.body | startswith("**OCR review")) | "\(.path):\(.line // .original_line)"] | unique | join("\n")' || true)
+
+                for idx in $(seq 0 $((INLINE_COUNT - 1))); do
+                  IC_PATH=$(jq -r ".inline_comments[$idx].path" "$RESP_FILE")
+                  IC_LINE=$(jq -r ".inline_comments[$idx].line" "$RESP_FILE")
+                  IC_BODY=$(jq -r ".inline_comments[$idx].body" "$RESP_FILE")
+                  KEY="${IC_PATH}:${IC_LINE}"
+                  if printf '%s\n' "$EXISTING_INLINE" | grep -Fxq "$KEY"; then
+                    echo "Skipping duplicate inline comment at $KEY"
+                    continue
+                  fi
+                  if jq -n \
+                    --arg body "$IC_BODY" \
+                    --arg commit_id "$HEAD_SHA" \
+                    --arg path "$IC_PATH" \
+                    --argjson line "$IC_LINE" \
+                    '{body: $body, commit_id: $commit_id, path: $path, line: $line, side: "RIGHT"}' \
+                    | gh api -X POST "/repos/$REPO/pulls/$PR_NUMBER/comments" --input - >/dev/null 2>&1; then
+                    echo "Posted inline comment at $KEY"
+                  else
+                    echo "::warning::Could not post inline comment at $KEY (line may be outside diff hunk); finding is still in summary comment."
+                  fi
+                done
+              fi
+
+              exit 0
+            elif [ "$STATUS" = "error" ]; then
+              ERR=$(jq -r '.error // "unknown error"' "$RESP_FILE")
+              echo "::error::Review failed: $ERR"
+              exit 1
+            fi
+          done
+
+          echo "::error::Timed out waiting for review job $JOB_ID"
+          exit 1
