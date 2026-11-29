@@ -1,4 +1,4 @@
-# yulin0629/.github
+# yulin0629/ci-workflows
 
 Shared reusable GitHub Actions workflows for personal repositories.
 
@@ -24,7 +24,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
       github.event.pull_request.author_association)
-    uses: yulin0629/.github/.github/workflows/reusable-agy-review.yml@main
+    uses: yulin0629/ci-workflows/.github/workflows/reusable-agy-review.yml@main
     secrets:
       AGY_REVIEW_TOKEN: ${{ secrets.AGY_REVIEW_TOKEN }}
 ```
